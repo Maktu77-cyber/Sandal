@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>Электронная книга</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    width: 100%; height: 100%;
+    background: #000; overflow: hidden;
+    font-family: sans-serif;
+    touch-action: none;
+  }
+  #stage {
+    position: fixed; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+    background: #000;
+  }
+  /* Базовый размер книги 720x480 */
+  #book {
+    position: relative;
+    width: 720px; height: 480px;
+    transform-origin: center center;
+    perspective: 2200px;
+    user-select: none;
+  }
+  /* Половины (левая/правая) */
+  .half {
+    position: absolute; top: 0;
+    width: 360px; height: 480px;
+    background: #faf7f2;
+    overflow: hidden;
+  }
+  .half.left  { left: 0;  border-radius: 8px 0 0 8px; box-shadow: inset -14px 0 22px -14px rgba(0,0,0,0.55); }
+  .half.right { left: 360px; border-radius: 0 8px 8px 0; box-shadow: inset 14px 0 22px -14px rgba(0,0,0,0.55); }
+  .half img {
+    width: 100%; height: 100%;
+    object-fit: cover; display: block;
+    pointer-events: none;
+  }
+  .half.empty { background: #050505; box-shadow: none; }
+  /* Тонкий корешок */
+  #spine {
+    position: absolute; top: 0; left: 358px;
+    width: 4px; height: 480px;
+    background: linear-gradient(to right, rgba(0,0,0,0.35), rgba(0,0,0,0.08), rgba(0,0,0,0.35));
+    z-index: 30; pointer-events: none;
+  }
+
+  /* Переворачиваемая страница (3D) */
+  #flipper {
+    position: absolute; top: 0;
+    width: 360px; height: 480px;
+    transform-style: preserve-3d;
+    z-index: 20;
+    display: none;
+    transition: transform 0.7s cubic-bezier(0.4,0.0,0.2,1.0);
+  }
+  #flipper.animating { display: block; }
+  #flipper .face {
+    position: absolute; inset: 0;
+    width: 100%; height: 100%;
+    backface-visibility: hidden;
+    -webkit-backface-visibility: hidden;
+    background: #faf7f2; overflow: hidden;
+  }
+  #flipper .face img { width:100%; height:100%; object-fit: cover; display:block; }
+  #flipper .front { z-index: 2; }
+  #flipper .back  { transform: rotateY(180deg); }
+  /* тень на переворачиваемой стороне */
+  #flipper .shadow {
+    position: absolute; inset: 0;
+    background: rgba(0,0,0,0);
+    pointer-events: none;
+    transition: background 0.7s cubic-bezier(0.4,0.0,0.2,1.0);
+    z-index: 3;
+  }
+
+  /* Кнопка полноэкранного режима */
+  #fsBtn {
+    position: fixed; right: 14px; bottom: 14px;
+    width: 42px; height: 42px; border-radius: 50%;
+    background: rgba(255,255,255,0.12);
+    color: rgba(255,255,255,0.85);
+    border: 1px solid rgba(255,255,255,0.15);
+    font-size: 20px; line-height: 42px; text-align: center;
+    cursor: pointer; z-index: 1000;
+    backdrop-filter: blur(4px);
+    transition: background 0.2s;
+  }
+  #fsBtn:hover { background: rgba(255,255,255,0.22); }
+
+  /* Кастомный fullscreen fallback */
+  body.customfs #stage { background: #000; }
+  body.customfs { background: #000; }
+
+  /* Кликабельные зоны */
+  #hitL, #hitR {
+    position: absolute; top: 0; width: 50%; height: 100%;
+    z-index: 40; cursor: pointer;
+  }
+  #hitL { left: 0; }
+  #hitR { right: 0; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <div id="book">
+    <div class="half left"  id="leftHalf"></div>
+    <div class="half right" id="rightHalf"></div>
+    <div id="spine"></div>
+    <div id="flipper">
+      <div class="face front"><img id="flipFront"></div>
+      <div class="face back"><img id="flipBack"></div>
+      <div class="shadow" id="flipShadow"></div>
+    </div>
+    <div id="hitL"></div>
+    <div id="hitR"></div>
+  </div>
+</div>
+<div id="fsBtn">⛶</div>
+
+<script>
+(function(){
+  "use strict";
+
+  // ---- Конфигурация страниц ----
+  // Всего изображений: 1 (обложка) ... 22 (конец)
+  const FIRST = 1, LAST = 22;
+  const IMG = n => n + ".png";
+
+  // Развороты (spreads). Каждый разворот = {left, right}
+  // Обложка: только справа. Конец: только слева.
+  // spread 0: обложка -> {left:null, right:1}
+  // spread 1: {2,3}, spread 2: {4,5} ... spread 10: {20,21}
+  // spread 11: конец -> {left:22, right:null}
+  const spreads = [];
+  spreads.push({ left: null, right: 1 });      // обложка
+  for (let n = 2; n <= 20; n += 2) {
+    spreads.push({ left: n, right: n + 1 });
+  }
+  spreads.push({ left: 22, right: null });     // конец
+  const TOTAL = spreads.length;                // 12 разворотов
+
+  let current = 0;
+  let flipping = false;
+
+  const leftHalf  = document.getElementById('leftHalf');
+  const rightHalf = document.getElementById('rightHalf');
+  const flipper   = document.getElementById('flipper');
+  const flipFront = document.getElementById('flipFront');
+  const flipBack  = document.getElementById('flipBack');
+  const flipShadow= document.getElementById('flipShadow');
+  const book      = document.getElementById('book');
+
+  // ---- Отрисовка разворота ----
+  function setHalf(el, num) {
+    el.innerHTML = '';
+    if (num === null) {
+      el.classList.add('empty');
+      return;
+    }
+    el.classList.remove('empty');
+    const img = document.createElement('img');
+    img.src = IMG(num);
+    el.appendChild(img);
+  }
+
+  function render(idx) {
+    const s = spreads[idx];
+    setHalf(leftHalf, s.left);
+    setHalf(rightHalf, s.right);
+  }
+
+  function mod(n, m){ return ((n % m) + m) % m; }
+
+  // ---- Предзагрузка ----
+  const cache = [];
+  function preload(){
+    for (let i = FIRST; i <= LAST; i++){
+      const im = new Image();
+      im.src = IMG(i);
+      cache.push(im);
+    }
+  }
+
+  // ---- Web Audio: шелест страниц ----
+  let audioCtx = null;
+  function ensureAudio(){
+    if (!audioCtx){
+      try {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      } catch(e){ audioCtx = null; }
+    }
+    if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+  }
+  function playFlipSound(){
+    if (!audioCtx) return;
+    const dur = 0.35;
+    const rate = audioCtx.sampleRate;
+    const frames = Math.floor(rate * dur);
+    const buffer = audioCtx.createBuffer(1, frames, rate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < frames; i++){
+      const t = i / frames;
+      // белый шум с быстрой атакой и затуханием
+      const env = Math.pow(1 - t, 2.2) * (t < 0.04 ? t / 0.04 : 1);
+      data[i] = (Math.random() * 2 - 1) * env * 0.5;
+    }
+    const src = audioCtx.createBufferSource();
+    src.buffer = buffer;
+    const filter = audioCtx.createBiquadFilter();
+    filter.type = 'highpass';
+    filter.frequency.value = 1200;
+    const gain = audioCtx.createGain();
+    gain.gain.value = 0.35;
+    src.connect(filter); filter.connect(gain); gain.connect(audioCtx.destination);
+    src.start();
+  }
+
+  // ---- Анимация перелистывания ----
+  // dir = +1 (вперёд), -1 (назад)
+  function turn(dir){
+    if (flipping) return;
+    ensureAudio();
+    flipping = true;
+    const next = mod(current + dir, TOTAL);
+    const curS = spreads[current];
+    const nextS = spreads[next];
+
+    if (dir > 0){
+      // Перелистываем ПРАВУЮ страницу справа налево
+      // front = текущая правая, back = будущая левая
+      flipFront.src = curS.right !== null ? IMG(curS.right) : '';
+      flipBack.src  = nextS.left !== null ? IMG(nextS.left) : '';
+      flipFront.parentElement.style.display = curS.right !== null ? 'block':'block';
+      flipper.style.left = '360px';
+      flipper.style.transformOrigin = 'left center';
+      flipper.style.transform = 'rotateY(0deg)';
+      flipper.classList.add('animating');
+      flipShadow.style.background = 'rgba(0,0,0,0)';
+      // Показываем правую половину следующего сразу под flipper (правая часть)
+      // но чтобы не мигало — установим фон-целевые половины после
+      requestAnimationFrame(()=>{ requestAnimationFrame(()=>{
+        flipper.style.transform = 'rotateY(-180deg)';
+        flipShadow.style.background = 'rgba(0,0,0,0.35)';
+      });});
+    } else {
+      // Перелистываем ЛЕВУЮ страницу слева направо
+      // front = текущая левая, back = будущая правая
+      flipFront.src = curS.left !== null ? IMG(curS.left) : '';
+      flipBack.src  = nextS.right !== null ? IMG(nextS.right) : '';
+      flipper.style.left = '0px';
+      flipper.style.transformOrigin = 'right center';
+      flipper.style.transform = 'rotateY(0deg)';
+      flipper.classList.add('animating');
+      flipShadow.style.background = 'rgba(0,0,0,0)';
+      requestAnimationFrame(()=>{ requestAnimationFrame(()=>{
+        flipper.style.transform = 'rotateY(180deg)';
+        flipShadow.style.background = 'rgba(0,0,0,0.35)';
+      });});
+    }
+
+    // Подготавливаем нижний слой: сразу отрисуем целевой разворот на статичных половинах,
+    // но перекроем перелистываемую часть flipper-ом.
+    // Чтобы не было провала — рисуем следующий разворот, кроме края который улетает.
+    if (dir > 0){
+      // правая половина уже уходит (flipper накрывает справа), левая должна остаться текущей
+      // Отрисуем: left текущая, right — временно пусто/следующая правая скрыта под flipper
+      setHalf(leftHalf, curS.left);
+      setHalf(rightHalf, nextS.right); // появится из-под улетающей
+    } else {
+      setHalf(rightHalf, curS.right);
+      setHalf(leftHalf, nextS.left);
+    }
+
+    playFlipSound();
+
+    const onEnd = ()=>{
+      flipper.removeEventListener('transitionend', onEnd);
+      flipper.classList.remove('animating');
+      flipper.style.transition = 'none';
+      flipper.style.transform = 'rotateY(0deg)';
+      flipShadow.style.background = 'rgba(0,0,0,0)';
+      // финальная отрисовка
+      current = next;
+      render(current);
+      // восстановить transition
+      requestAnimationFrame(()=>{
+        flipper.style.transition = '';
+        flipping = false;
+      });
+    };
+    flipper.addEventListener('transitionend', onEnd);
+    // страховка на случай пропуска transitionend
+    setTimeout(()=>{ if (flipping){ onEnd(); } }, 900);
+  }
+
+  function next(){ turn(+1); }
+  function prev(){ turn(-1); }
+
+  // ---- Масштабирование ----
+  const BASE_W = 720, BASE_H = 480;
+  function fit(){
+    const vw = window.innerWidth, vh = window.innerHeight;
+    const scale = Math.min(vw / BASE_W, vh / BASE_H);
+    book.style.transform = 'scale(' + scale + ')';
+  }
+  window.addEventListener('resize', fit);
+  window.addEventListener('orientationchange', ()=> setTimeout(fit, 200));
+
+  // ---- Клики по половинам ----
+  document.getElementById('hitL').addEventListener('click', prev);
+  document.getElementById('hitR').addEventListener('click', next);
+
+  // ---- Клавиатура ----
+  window.addEventListener('keydown', function(e){
+    if (e.key === 'ArrowLeft' || e.key === 'PageUp'){ prev(); e.preventDefault(); }
+    else if (e.key === 'ArrowRight' || e.key === 'PageDown'){ next(); e.preventDefault(); }
+    else if (e.key === 'Escape'){ if (isCustomFS) exitFS(); }
+  });
+
+  // ---- Колёсико мыши ----
+  let wheelLock = false;
+  book.addEventListener('wheel', function(e){
+    e.preventDefault();
+    if (wheelLock) return;
+    const d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+    if (Math.abs(d) < 8) return;
+    wheelLock = true;
+    if (d > 0) next(); else prev();
+    setTimeout(()=>{ wheelLock = false; }, 750);
+  }, { passive: false });
+
+  // ---- Свайпы ----
+  let tsx = 0, tsy = 0, touching = false;
+  book.addEventListener('touchstart', function(e){
+    if (e.touches.length === 1){
+      touching = true;
+      tsx = e.touches[0].clientX;
+      tsy = e.touches[0].clientY;
+    }
+    ensureAudio();
+  }, { passive: true });
+  book.addEventListener('touchend', function(e){
+    if (!touching) return;
+    touching = false;
+    const t = e.changedTouches[0];
+    const dx = t.clientX - tsx;
+    const dy = t.clientY - tsy;
+    if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy)){
+      if (dx < 0) next(); else prev();
+    }
+  }, { passive: true });
+
+  // активация звука при первом взаимодействии
+  window.addEventListener('pointerdown', ensureAudio, { once: true });
+
+  // ---- Полноэкранный режим ----
+  const fsBtn = document.getElementById('fsBtn');
+  let isCustomFS = false;
+
+  function inNativeFS(){
+    return document.fullscreenElement || document.webkitFullscreenElement;
+  }
+  function enterFS(){
+    const el = document.documentElement;
+    const req = el.requestFullscreen || el.webkitRequestFullscreen || el.mozRequestFullScreen || el.msRequestFullscreen;
+    if (req){
+      try {
+        const p = req.call(el);
+        if (p && p.catch){ p.catch(()=> enableCustomFS()); }
+      } catch(e){ enableCustomFS(); }
+    } else {
+      enableCustomFS();
+    }
+    fsBtn.textContent = '✕';
+  }
+  function exitFS(){
+    if (inNativeFS()){
+      const ex = document.exitFullscreen || document.webkitExitFullscreen || document.mozCancelFullScreen || document.msExitFullscreen;
+      if (ex) { try { ex.call(document); } catch(e){} }
+    }
+    disableCustomFS();
+    fsBtn.textContent = '⛶';
+  }
+  function enableCustomFS(){
+    isCustomFS = true;
+    document.body.classList.add('customfs');
+    fit();
+  }
+  function disableCustomFS(){
+    isCustomFS = false;
+    document.body.classList.remove('customfs');
+    fit();
+  }
+  fsBtn.addEventListener('click', function(){
+    ensureAudio();
+    if (inNativeFS() || isCustomFS){ exitFS(); }
+    else { enterFS(); }
+  });
+  document.addEventListener('fullscreenchange', ()=>{
+    fsBtn.textContent = inNativeFS() ? '✕' : (isCustomFS ? '✕' : '⛶');
+    fit();
+  });
+  document.addEventListener('webkitfullscreenchange', ()=>{
+    fsBtn.textContent = inNativeFS() ? '✕' : (isCustomFS ? '✕' : '⛶');
+    fit();
+  });
+
+  // ---- Инициализация ----
+  preload();
+  render(current);
+  fit();
+
+})();
+</script>
+</body>
+</html>
